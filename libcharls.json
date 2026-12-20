@@ -1,6 +1,6 @@
 {
     "name": "libcharls",
-    "version": "1.0.2",
+    "version": "1.0.10",
     "description": "JPEG-LS image decoder",
     "filters": [
         "jlsdec"

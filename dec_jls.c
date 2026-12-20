@@ -4,8 +4,13 @@
  *  This file is part of GPAC / JPEG-LS decoder filter, based on CharLS
  *  (https://github.com/team-charls/charls) through its C API.
  *
- *  Samples deeper than 8 bits are shifted down to 8 bits, and planar scans are
- *  interleaved here, so the filter always outputs 8-bit greyscale or RGB.
+ *  Samples deeper than 8 bits are shifted down to 8 bits, planar scans are
+ *  interleaved here and grey is replicated on three channels, so the filter
+ *  outputs 8-bit RGB.
+ *
+ *  It also takes a JPEG-LS stream from a demultiplexer (a DICOM frame), whose
+ *  properties it keeps; when that source declares 16-bit grey, grey
+ *  pictures leave as such, with all their bits, for a windowing filter.
  */
 
 #include <gpac/filters.h>
@@ -32,15 +37,28 @@ void __cxa_throw(void *thrown_exception, void *tinfo, void (*dest)(void *))
 	abort();
 }
 
+/* 16-bit grey, little endian, the stored value right-aligned, and JPEG-LS:
+ * GPAC has neither, the DICOM demultiplexer and the windowing filter share
+ * them by these values */
+#ifndef GF_PIXEL_GREY16
+#define GF_PIXEL_GREY16 GF_4CC('G', 'R', '1', '6')
+#endif
+#ifndef GF_CODECID_JPEG_LS
+#define GF_CODECID_JPEG_LS GF_4CC('j', 'l', 's', ' ')
+#endif
+
 typedef struct
 {
 	GF_FilterPid *ipid, *opid;
 	Bool is_playing;
+	/* fed by a demultiplexer rather than a file, and asked for 16-bit grey */
+	Bool stream, grey16;
 } GF_JLSDecCtx;
 
 static GF_Err jlsdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_remove)
 {
 	GF_JLSDecCtx *ctx = (GF_JLSDecCtx *)gf_filter_get_udta(filter);
+	const GF_PropertyValue *p;
 
 	if (is_remove)
 	{
@@ -61,9 +79,23 @@ static GF_Err jlsdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is
 	if (!ctx->opid)
 		ctx->opid = gf_filter_pid_new(filter);
 
+	p = gf_filter_pid_get_property(pid, GF_PROP_PID_STREAM_TYPE);
+	ctx->stream = (p && p->value.uint == GF_STREAM_VISUAL) ? GF_TRUE : GF_FALSE;
+	if (ctx->stream)
+	{
+		/* the size and the display properties of the source go on: the graph
+		 * is resolved from what the pid says now */
+		u32 width;
+		gf_filter_pid_copy_properties(ctx->opid, pid);
+		p = gf_filter_pid_get_property(pid, GF_PROP_PID_PIXFMT);
+		ctx->grey16 = (p && p->value.uint == GF_PIXEL_GREY16) ? GF_TRUE : GF_FALSE;
+		p = gf_filter_pid_get_property(pid, GF_PROP_PID_WIDTH);
+		width = p ? p->value.uint : 0;
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STRIDE, &PROP_UINT(width * (ctx->grey16 ? 2 : 3)));
+	}
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_VISUAL));
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CODECID, &PROP_UINT(GF_CODECID_RAW));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT(GF_PIXEL_RGB));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT(ctx->grey16 ? GF_PIXEL_GREY16 : GF_PIXEL_RGB));
 
 	return GF_OK;
 }
@@ -88,7 +120,8 @@ static GF_Err jlsdec_process(GF_Filter *filter)
 {
 	GF_FilterPacket *pck, *dst_pck;
 	u8 *data, *output, *decoded = NULL;
-	u32 size, out_size, x, y, nb_comp, bytes_per_sample, shift;
+	u32 size, out_size, x, y, nb_comp, bytes_per_sample, shift, out_comp;
+	Bool grey16;
 	size_t dest_size = 0;
 	charls_jpegls_decoder *dec = NULL;
 	charls_frame_info info;
@@ -157,14 +190,16 @@ static GF_Err jlsdec_process(GF_Filter *filter)
 		return GF_NOT_SUPPORTED;
 	}
 	bytes_per_sample = (info.bits_per_sample > 8) ? 2 : 1;
-	shift = (info.bits_per_sample > 8) ? (info.bits_per_sample - 8) : 0;
-
-	out_size = info.width * info.height * nb_comp;
-
+	grey16 = (ctx->grey16 && nb_comp == 1) ? GF_TRUE : GF_FALSE;
+	/* 16-bit grey keeps every bit; RGB has 8 per channel */
+	shift = (!grey16 && info.bits_per_sample > 8) ? (info.bits_per_sample - 8) : 0;
+	out_comp = grey16 ? 2 : 3;
+	out_size = info.width * info.height * out_comp;
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_WIDTH, &PROP_UINT(info.width));
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_HEIGHT, &PROP_UINT(info.height));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STRIDE, &PROP_UINT(info.width * nb_comp));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT((nb_comp == 3) ? GF_PIXEL_RGB : GF_PIXEL_GREYSCALE));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STRIDE, &PROP_UINT(info.width * out_comp));
+	/* not GREYSCALE: that format has no path to the image writer here */
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT(grey16 ? GF_PIXEL_GREY16 : GF_PIXEL_RGB));
 
 	dst_pck = gf_filter_pck_new_alloc(ctx->opid, out_size, &output);
 	if (!dst_pck)
@@ -195,7 +230,19 @@ static GF_Err jlsdec_process(GF_Filter *filter)
 				{
 					v = decoded[src_index];
 				}
-				output[((size_t)y * info.width + x) * nb_comp + c] = (u8)v;
+				if (grey16)
+				{
+					/* little endian */
+					output[((size_t)y * info.width + x) * 2] = (u8)(v & 0xFF);
+					output[((size_t)y * info.width + x) * 2 + 1] = (u8)(v >> 8);
+				}
+				else if (nb_comp == 1)
+				{
+					u8 *o = output + ((size_t)y * info.width + x) * 3;
+					o[0] = o[1] = o[2] = (u8)v;
+				}
+				else
+					output[((size_t)y * info.width + x) * 3 + c] = (u8)v;
 			}
 		}
 	}
@@ -218,6 +265,13 @@ static const GF_FilterCapability JLSDecCaps[] =
 		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
 		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "jls"),
 		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, "image/jls|image/x-jls"),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_VISUAL),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_RAW),
+		{0},
+		/* a JPEG-LS stream, one picture per packet: what a DICOM demultiplexer sends */
+		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_VISUAL),
+		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_CODECID, GF_CODECID_JPEG_LS),
+		CAP_BOOL(GF_CAPS_INPUT_EXCLUDED, GF_PROP_PID_UNFRAMED, GF_TRUE),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_VISUAL),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_RAW),
 };

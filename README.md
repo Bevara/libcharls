@@ -1,6 +1,23 @@
 # libcharls
 This filter decodes JPEG-LS (ISO/IEC 14495-1) images using CharLS.
 
+## JPEG-LS streams from a demultiplexer, and grey pictures
+
+Besides whole `.jls` files, the filter takes a JPEG-LS stream
+(`GF_4CC('j','l','s',' ')`, one picture per packet, a codec identifier GPAC
+does not have), which is what the `dicom` filter sends. The properties of
+the source are kept. When it declares the pixel format
+`GF_4CC('G','R','1','6')` (16-bit grey, little endian), grey pictures leave
+in that format with all their bits, for the `greywin` filter to window.
+
+Since 1.0.10 a grey picture otherwise leaves as RGB, the grey replicated on
+three channels: it used to leave as 8-bit greyscale, a format with no path
+to the image writer, so grey `.jls` files did not display.
+
+The module needs the full solver: it imports C++ runtime symbols that
+`mm_solver_minimal` does not export. A stream that makes CharLS throw stops
+the module rather than being refused.
+
 ## Requirements
 
 [CMake](https://cmake.org/) is used as a build system. To install it, follow
